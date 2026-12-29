@@ -26,6 +26,26 @@ export function isOperationsConsoleIssue(issue) {
     || /operations console, not a product backlog item/.test(body);
 }
 
+function hasDailyPublicationScope(issue) {
+  const title = normalized(issue.title).replace(/^p[01]\b[\s:–—-]*/, '');
+  const body = issue.body || '';
+  const explicitImpact = /^blocks:? daily (?:usd impact )?publication\.?$/im;
+  return /^daily(?:[ -]news| usd impact| publication)\b/.test(title)
+    || explicitImpact.test(title.split(/\s+[—–-]\s+/).at(-1))
+    || explicitImpact.test(body)
+    || /^<!--\s*usd-impact-daily-failure-stage:\s*[a-z0-9-]+\s*-->$/im.test(body);
+}
+
+export function selectDailyIssueHold(rankedIssues, rawIssues) {
+  const eligible = rankedIssues.filter((issue) => !issue.blocked && ['P0', 'P1'].includes(issue.priority));
+  const scoped = new Set(rawIssues.filter(hasDailyPublicationScope).map((issue) => issue.number));
+  const blocker = eligible.find((issue) => scoped.has(issue.number)) || null;
+  // Keep the existing dispatch interlock when the incident's scope is unknown.
+  const unscopedIssueHold = !blocker && eligible.some((issue) =>
+    /daily|news|publish|publishing|workflow|automation/i.test(issue.title));
+  return { blocker, unscopedIssueHold };
+}
+
 export function selectNextActionableIssue(issues) {
   if (!Array.isArray(issues)) return null;
   return issues.find((issue) => issue && !issue.blocked) || null;
@@ -120,12 +140,13 @@ export function evaluateDailyDispatch({
   daily,
   dailyHealth,
   dailyIssueBlocker = null,
+  unscopedIssueHold = false,
 }) {
   const currentQualityGreen = isCompletedSuccess(quality)
     && runMatchesHead(quality, websiteHeadSha);
   const dailyFailureStale = isFailureOnOlderHead(daily, websiteHeadSha);
   const dailyHealthFailureStale = isFailureOnOlderHead(dailyHealth, websiteHeadSha);
-  const recoveryEligible = normalized(command) === 'daily'
+  const staleRecoveryCandidate = normalized(command) === 'daily'
     && !dailyIssueBlocker
     && currentQualityGreen
     && dailyFailureStale
@@ -168,7 +189,20 @@ export function evaluateDailyDispatch({
     });
   }
 
-  if (isCompletedSuccess(dailyHealth)) {
+  const healthGreen = isCompletedSuccess(dailyHealth);
+  if (unscopedIssueHold && (healthGreen || staleRecoveryCandidate)) {
+    return Object.freeze({
+      allowed: false,
+      mode: 'blocked',
+      reason: 'Preflight on hold: a P0/P1 issue matched the general publication check. Its impact on Daily is unverified.',
+      recoveryEligible: false,
+      currentQualityGreen,
+      dailyFailureStale,
+      dailyHealthFailureStale,
+    });
+  }
+
+  if (healthGreen) {
     return Object.freeze({
       allowed: true,
       mode: 'standard',
@@ -180,7 +214,7 @@ export function evaluateDailyDispatch({
     });
   }
 
-  if (recoveryEligible) {
+  if (staleRecoveryCandidate) {
     return Object.freeze({
       allowed: true,
       mode: 'stale-failure-recovery',

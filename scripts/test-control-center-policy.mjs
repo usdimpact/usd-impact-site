@@ -11,6 +11,7 @@ import {
   isOperationsConsoleIssue,
   isRunUnknown,
   runMatchesHead,
+  selectDailyIssueHold,
   selectNextActionableIssue,
   selectWorkflowRun,
 } from './control-center-policy.mjs';
@@ -34,6 +35,53 @@ const run = ({ status = 'completed', conclusion = 'success', headSha = currentHe
   assert.equal(selectWorkflowRun(runs, { headSha: currentHead }), currentMainRun);
   assert.equal(selectWorkflowRun(runs, { headSha: 'missing-head-sha' }), null);
   assert.equal(selectWorkflowRun(null, { headSha: currentHead }), null);
+}
+
+{
+  const daily = { number: 840, priority: 'P1', title: 'P1 — Daily USD Impact automation requires attention' };
+  const dials = { number: 1280, priority: 'P1', title: 'P1 — Three Dials snapshot automation requires attention' };
+  const shared = { number: 41, priority: 'P0', title: 'Shared build service unavailable' };
+  const dependency = { ...shared, body: 'Impact\nBlocks: Daily publication' };
+  const marked = { ...shared, body: '<!-- usd-impact-daily-failure-stage: publication -->' };
+
+  for (const ranked of [[dials, daily], [daily, dials]]) {
+    assert.deepEqual(selectDailyIssueHold(ranked, ranked), { blocker: daily, unscopedIssueHold: false });
+  }
+  for (const evidence of [dependency, marked]) {
+    // Raw issues have bodies; ranked snapshot rows do not.
+    assert.deepEqual(selectDailyIssueHold([shared, daily], [daily, evidence]), {
+      blocker: shared, unscopedIssueHold: false,
+    });
+  }
+  const titled = { ...shared, title: 'Shared build failure — blocks Daily publication' };
+  assert.equal(selectDailyIssueHold([titled], [titled]).blocker, titled);
+  for (const issue of [
+    dials,
+    { ...shared, title: 'Weekly publishing workflow failed', body: 'Failure stage: publication' },
+    { ...shared, title: 'Daily Card email automation', body: 'Does not block Daily publication.' },
+  ]) {
+    const hold = selectDailyIssueHold([issue], [issue]);
+    assert.deepEqual(hold, { blocker: null, unscopedIssueHold: true });
+    for (const signal of [run(), run({ conclusion: 'failure', headSha: oldHead })]) {
+      const decision = evaluateDailyDispatch({
+        command: 'daily', websiteHeadSha: currentHead, quality: run(), daily: signal, dailyHealth: signal,
+        dailyIssueBlocker: hold.blocker, unscopedIssueHold: hold.unscopedIssueHold,
+      });
+      assert.equal(decision.allowed, false);
+      assert.equal(decision.recoveryEligible, false);
+      assert.match(decision.reason, /impact on Daily is unverified/);
+      assert.doesNotMatch(decision.reason, /#\d/);
+    }
+  }
+  const qualityFailure = evaluateDailyDispatch({
+    command: 'daily', websiteHeadSha: currentHead, quality: run({ conclusion: 'failure' }),
+    daily: run(), dailyHealth: run(), unscopedIssueHold: true,
+  });
+  assert.equal(qualityFailure.allowed, false);
+  assert.match(qualityFailure.reason, /Web Quality/);
+  for (const excluded of [{ ...daily, blocked: true }, { ...daily, priority: 'P2' }]) {
+    assert.deepEqual(selectDailyIssueHold([excluded], [daily]), { blocker: null, unscopedIssueHold: false });
+  }
 }
 
 assert.equal(isCompletedSuccess(run()), true);
